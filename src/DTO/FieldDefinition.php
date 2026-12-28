@@ -2,6 +2,8 @@
 
 namespace ResourceTs\DTO;
 
+use ResourceTs\Support\TypeSyntax;
+
 class FieldDefinition
 {
     public function __construct(
@@ -18,7 +20,7 @@ class FieldDefinition
     {
         $type = $this->typescriptType;
 
-        if ($this->nullable && ! str_contains($type, 'null')) {
+        if ($this->nullable && ! in_array('null', TypeSyntax::splitUnion($type), true)) {
             $type = "{$type} | null";
         }
 
@@ -32,6 +34,6 @@ class FieldDefinition
     {
         $optional = $this->optional ? '?' : '';
 
-        return "{$this->name}{$optional}: {$this->toTypeString()}";
+        return TypeSyntax::propertyName($this->name)."{$optional}: {$this->toTypeString()}";
     }
 }

@@ -1,0 +1,69 @@
+<?php
+
+use Illuminate\Support\Facades\File;
+use ResourceTs\Tests\Fixtures\App\PatternsResource;
+use ResourceTs\Tests\Fixtures\Conflicts\AccountResource;
+
+beforeEach(function () {
+    $this->output = sys_get_temp_dir().'/resource-ts-'.bin2hex(random_bytes(8));
+
+    config([
+        'resource-ts.paths' => [__DIR__.'/../Fixtures/App'],
+        'resource-ts.output.path' => $this->output,
+    ]);
+});
+
+afterEach(function () {
+    File::deleteDirectory($this->output);
+});
+
+it('writes a file per resource and imports referenced types', function () {
+    $this->artisan('typescript:generate')->assertSuccessful();
+
+    $files = array_map(fn ($file) => $file->getFilename(), File::files($this->output));
+
+    expect($files)->toEqualCanonicalizing([
+        'Child.d.ts', 'CustomAccount.d.ts', 'Inheriting.d.ts', 'Parent.d.ts', 'Patterns.d.ts',
+    ]);
+    expect(File::get($this->output.'/Patterns.d.ts'))
+        ->toContain("import type { CustomAccount } from './CustomAccount';\n\nexport type Patterns = {");
+    expect(File::get($this->output.'/Parent.d.ts'))->not->toContain('import');
+});
+
+it('imports referenced types when generating one resource', function () {
+    $this->artisan('typescript:generate', ['--resource' => PatternsResource::class])->assertSuccessful();
+
+    expect(File::files($this->output))->toHaveCount(1);
+    expect(File::get($this->output.'/Patterns.d.ts'))->toContain("from './CustomAccount'");
+});
+
+it('writes a single file without imports', function () {
+    $this->artisan('typescript:generate', ['--single-file' => true])->assertSuccessful();
+
+    expect(File::files($this->output))->toHaveCount(1);
+    expect(File::get($this->output.'/resources.d.ts'))
+        ->toContain('export type CustomAccount = {')
+        ->toContain('export type Patterns = {')
+        ->not->toContain('import');
+});
+
+it('fails without writing files when type names conflict', function (array $options) {
+    config(['resource-ts.paths' => [__DIR__.'/../Fixtures/Conflicts']]);
+
+    $this->artisan('typescript:generate', $options)->assertFailed();
+
+    expect(is_dir($this->output))->toBeFalse();
+})->with([
+    'all resources' => [[]],
+    'one resource' => [['--resource' => AccountResource::class]],
+]);
+
+it('rejects invalid input', function (array $options) {
+    $this->artisan('typescript:generate', $options)->assertFailed();
+
+    expect(is_dir($this->output))->toBeFalse();
+})->with([
+    'missing class' => [['--resource' => 'Missing']],
+    'not a resource' => [['--resource' => stdClass::class]],
+    'conflicting modes' => [['--separate-files' => true, '--single-file' => true]],
+]);

@@ -5,9 +5,10 @@ namespace ResourceTs\Analyzers;
 use Illuminate\Http\Resources\Json\JsonResource;
 use Illuminate\Support\Facades\File;
 use ReflectionClass;
-use ResourceTs\Attributes\Typescript;
 use ResourceTs\DTO\FieldDefinition;
 use ResourceTs\DTO\ResourceDefinition;
+use ResourceTs\Support\SourceFile;
+use ResourceTs\Support\TypeName;
 
 class ResourceAnalyzer
 {
@@ -41,7 +42,7 @@ class ResourceAnalyzer
 
         return new ResourceDefinition(
             className: $resourceClass,
-            typeName: $this->resolveTypeName($resourceClass, $attribute),
+            typeName: TypeName::for($resourceClass),
             fields: $fields,
         );
     }
@@ -53,26 +54,47 @@ class ResourceAnalyzer
      */
     public function analyzeAll(): array
     {
-        $paths = config('resource-ts.paths', []);
-        $definitions = [];
-
-        foreach ($paths as $path) {
-            if (! is_dir($path)) {
-                continue;
-            }
-
-            $classes = $this->discoverResourceClasses($path);
-
-            foreach ($classes as $class) {
-                $definitions[] = $this->analyze($class);
-            }
-        }
+        $definitions = array_map($this->analyze(...), $this->discoverAll());
 
         if (config('resource-ts.sort_types', true)) {
             usort($definitions, fn (ResourceDefinition $a, ResourceDefinition $b) => strcmp($a->typeName, $b->typeName));
         }
 
         return $definitions;
+    }
+
+    /**
+     * Map every resource class in the configured paths to its TypeScript type name.
+     *
+     * @return array<string, string>
+     */
+    public function typeNames(): array
+    {
+        $names = [];
+
+        foreach ($this->discoverAll() as $class) {
+            $names[$class] = TypeName::for($class);
+        }
+
+        return $names;
+    }
+
+    /**
+     * Discover the resource classes in all configured paths.
+     *
+     * @return string[]
+     */
+    protected function discoverAll(): array
+    {
+        $classes = [];
+
+        foreach (config('resource-ts.paths', []) as $path) {
+            if (is_dir($path)) {
+                array_push($classes, ...$this->discoverResourceClasses($path));
+            }
+        }
+
+        return array_values(array_unique($classes));
     }
 
     /**
@@ -91,59 +113,20 @@ class ResourceAnalyzer
                 continue;
             }
 
-            $className = $this->resolveClassNameFromFile($file->getRealPath());
+            foreach (SourceFile::parse($file->getRealPath())->classNames() as $className) {
+                if (! is_subclass_of($className, JsonResource::class)) {
+                    continue;
+                }
 
-            if ($className === null) {
-                continue;
+                if ((new ReflectionClass($className))->isAbstract()) {
+                    continue;
+                }
+
+                $classes[] = $className;
             }
-
-            if (! class_exists($className)) {
-                continue;
-            }
-
-            $reflection = new ReflectionClass($className);
-
-            if ($reflection->isAbstract()) {
-                continue;
-            }
-
-            if (! $reflection->isSubclassOf(JsonResource::class)) {
-                continue;
-            }
-
-            $classes[] = $className;
         }
 
         return $classes;
-    }
-
-    /**
-     * Resolve the fully qualified class name from a PHP file.
-     */
-    protected function resolveClassNameFromFile(string $filePath): ?string
-    {
-        $contents = file_get_contents($filePath);
-
-        if ($contents === false) {
-            return null;
-        }
-
-        $namespace = null;
-        $class = null;
-
-        if (preg_match('/namespace\s+([\w\\\\]+)\s*;/', $contents, $matches)) {
-            $namespace = $matches[1];
-        }
-
-        if (preg_match('/class\s+(\w+)/', $contents, $matches)) {
-            $class = $matches[1];
-        }
-
-        if ($class === null) {
-            return null;
-        }
-
-        return $namespace !== null ? "{$namespace}\\{$class}" : $class;
     }
 
     /**
@@ -167,7 +150,15 @@ class ResourceAnalyzer
 
         // Apply overrides to static fields
         foreach ($staticFields as $field) {
-            $merged[] = $overridesByName[$field->name] ?? $field;
+            $override = $overridesByName[$field->name] ?? null;
+
+            // An override replaces the type, but the field can still be absent
+            $merged[] = $override === null ? $field : new FieldDefinition(
+                name: $field->name,
+                typescriptType: $override->typescriptType,
+                optional: $field->optional,
+                nullable: $override->nullable,
+            );
             unset($overridesByName[$field->name]);
         }
 
@@ -177,25 +168,5 @@ class ResourceAnalyzer
         }
 
         return $merged;
-    }
-
-    /**
-     * Determine the TypeScript type name for a resource.
-     */
-    protected function resolveTypeName(string $resourceClass, ?Typescript $attribute): string
-    {
-        // Explicit name from attribute takes priority
-        if ($attribute?->name !== null) {
-            return $attribute->name;
-        }
-
-        $shortName = class_basename($resourceClass);
-        $stripSuffix = config('resource-ts.strip_resource_suffix', true);
-
-        if ($stripSuffix && str_ends_with($shortName, 'Resource')) {
-            $shortName = substr($shortName, 0, -8);
-        }
-
-        return $shortName;
     }
 }

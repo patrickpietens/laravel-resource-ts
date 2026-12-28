@@ -46,7 +46,7 @@ it('infers types from model casts via attribute', function () {
     expect($fieldsByName->get('is_admin')->typescriptType)->toBe('boolean');
     expect($fieldsByName->get('balance')->typescriptType)->toBe('number');
     expect($fieldsByName->get('email_verified_at')->typescriptType)->toBe('string');
-    expect($fieldsByName->get('metadata')->typescriptType)->toBe('unknown[]');
+    expect($fieldsByName->get('metadata')->typescriptType)->toBe('unknown[] | Record<string, unknown>');
     expect($fieldsByName->get('settings')->typescriptType)->toBe('Record<string, unknown>');
 });
 
