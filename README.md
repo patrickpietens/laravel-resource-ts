@@ -6,6 +6,11 @@
 
 Transform your Laravel API Resources into TypeScript type definitions. The package uses a hybrid approach: static analysis of your `toArray()` methods handles common patterns automatically, while PHP 8 attributes let you take over for anything the analyzer can't infer.
 
+## Requirements
+
+- PHP 8.3 or later
+- Laravel 12 or 13
+
 ## Installation
 
 ```bash
@@ -218,7 +223,7 @@ Please see [CHANGELOG](CHANGELOG.md) for more information on what has changed re
 
 ## Security Vulnerabilities
 
-Please review [our security policy](../../security/policy) on how to report security vulnerabilities.
+Please review [our security policy](SECURITY.md) on how to report security vulnerabilities.
 
 ## Credits
 
