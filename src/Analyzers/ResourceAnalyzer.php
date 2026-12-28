@@ -23,7 +23,8 @@ class ResourceAnalyzer
     public function analyze(string $resourceClass): ResourceDefinition
     {
         // Get fields from static analysis
-        $staticFields = $this->staticAnalyzer->analyze($resourceClass);
+        $shape = $this->staticAnalyzer->analyzeShape($resourceClass);
+        $staticFields = $shape->toFields();
 
         // Get attribute overrides
         $attributeFields = $this->attributeAnalyzer->analyze($resourceClass);
@@ -40,10 +41,21 @@ class ResourceAnalyzer
             ));
         }
 
+        $overridden = array_column($attributeFields, 'name');
+        $unknownFields = array_filter(
+            $fields,
+            fn (FieldDefinition $field) => $field->typescriptType === 'unknown' && ! in_array($field->name, $overridden, true),
+        );
+
+        // Overrides for fields the analyzer didn't find show that the gap is known
+        $addsFields = array_diff($overridden, array_column($staticFields, 'name')) !== [];
+
         return new ResourceDefinition(
             className: $resourceClass,
             typeName: TypeName::for($resourceClass),
             fields: $fields,
+            unknownFields: array_column($unknownFields, 'name'),
+            complete: $shape->complete || $addsFields,
         );
     }
 

@@ -83,6 +83,16 @@ it('fails without writing files when type names conflict', function (array $opti
     'one resource' => [['--resource' => AccountResource::class]],
 ]);
 
+it('warns about fields it cannot determine or type', function () {
+    config(['resource-ts.paths' => [__DIR__.'/../Fixtures/Gaps']]);
+
+    $this->artisan('typescript:generate')
+        ->expectsOutputToContain('Unknown: no type found for name.')
+        ->expectsOutputToContain('Variable: some fields could not be determined')
+        ->doesntExpectOutputToContain('Relations:')
+        ->assertSuccessful();
+});
+
 it('rejects invalid input', function (array $options) {
     $this->artisan('typescript:generate', $options)->assertFailed();
 
