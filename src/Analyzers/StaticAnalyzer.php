@@ -53,10 +53,20 @@ class StaticAnalyzer implements TypeInferrer
             resourceClass: $resourceClass,
             declaringClass: $resourceClass,
             casts: $this->modelResolver->casts($model),
-            nullableColumns: $this->modelResolver->nullableColumns($model),
+            columns: $this->modelResolver->columns($model),
         );
 
         return $this->inferToArrayShape($resourceClass, $context);
+    }
+
+    /**
+     * List what went wrong while reading the database.
+     *
+     * @return string[]
+     */
+    public function problems(): array
+    {
+        return $this->modelResolver->problems();
     }
 
     /**
@@ -418,12 +428,10 @@ class StaticAnalyzer implements TypeInferrer
      */
     protected function inferPropertyType(string $property, AnalysisContext $context): InferredType
     {
-        $type = TypeMapper::fromModelProperty($property, $context->casts) ?? 'unknown';
+        $column = $context->columns[$property] ?? InferredType::unknown();
+        $type = TypeMapper::fromModelProperty($property, $context->casts) ?? $column->type;
 
-        return new InferredType(
-            $type,
-            nullable: $type !== 'unknown' && in_array($property, $context->nullableColumns, true),
-        );
+        return new InferredType($type, nullable: $type !== 'unknown' && $column->nullable);
     }
 
     protected function inferEnumValueType(

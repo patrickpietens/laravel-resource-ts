@@ -8,6 +8,11 @@ use ResourceTs\Tests\Fixtures\Enums\Status;
 
 class Account extends Model
 {
+    public function getNicknameAttribute(?string $value): array
+    {
+        return explode(' ', (string) $value);
+    }
+
     protected function casts(): array
     {
         return [

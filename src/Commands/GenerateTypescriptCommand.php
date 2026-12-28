@@ -41,8 +41,9 @@ class GenerateTypescriptCommand extends Command
 
         $this->components->info('Generating TypeScript definitions...');
 
+        $staticAnalyzer = new StaticAnalyzer;
         $analyzer = new ResourceAnalyzer(
-            new StaticAnalyzer,
+            $staticAnalyzer,
             new AttributeAnalyzer,
         );
 
@@ -103,6 +104,10 @@ class GenerateTypescriptCommand extends Command
                 count($def->fields),
             ])->toArray(),
         );
+
+        foreach ($staticAnalyzer->problems() as $problem) {
+            $this->components->warn($problem);
+        }
 
         $this->reportGaps($definitions);
 

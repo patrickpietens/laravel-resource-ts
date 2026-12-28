@@ -2,6 +2,17 @@
 
 All notable changes to `laravel-resource-ts` will be documented in this file.
 
+## v0.2.0 - 2026-12-28
+
+### Added
+
+- Fields without a cast get their type from the database column, on SQLite, MySQL, MariaDB and PostgreSQL. When the database can't be read, the command shows a warning and uses the casts alone.
+
+### Changed
+
+- The `read_database` setting replaces `nullable_from_database` and is on by default, so nullable columns now get `| null` unless you turn it off. If you published the config file, replace the old setting.
+- `created_at` and `updated_at` never get `| null`, because Eloquent always fills them.
+
 ## v0.1.0 - 2026-12-28
 
 First release, for PHP 8.3 and later with Laravel 12 or 13.

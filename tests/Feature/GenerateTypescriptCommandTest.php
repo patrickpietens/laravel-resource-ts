@@ -93,6 +93,21 @@ it('warns about fields it cannot determine or type', function () {
         ->assertSuccessful();
 });
 
+it('falls back to casts when the database cannot be read', function (array $connection, string $warning) {
+    config([
+        'database.default' => 'testing',
+        'database.connections.testing' => $connection,
+        'resource-ts.paths' => [__DIR__.'/../Fixtures/Database'],
+    ]);
+
+    $this->artisan('typescript:generate')->expectsOutputToContain($warning)->assertSuccessful();
+
+    expect(File::get($this->output.'/Columns.d.ts'))->toContain('name: unknown;')->toContain('created_at: string;');
+})->with([
+    'no connection' => [['driver' => 'sqlite', 'database' => '/missing/database.sqlite'], 'Could not read the [testing] database'],
+    'no table' => [['driver' => 'sqlite', 'database' => ':memory:'], 'Table [accounts] was not found'],
+]);
+
 it('rejects invalid input', function (array $options) {
     $this->artisan('typescript:generate', $options)->assertFailed();
 

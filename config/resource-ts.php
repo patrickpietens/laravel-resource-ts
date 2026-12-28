@@ -62,16 +62,17 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Nullable From Database
+    | Read Database
     |--------------------------------------------------------------------------
     |
-    | When enabled, the package reads the table of each resource's model and
-    | adds "| null" to fields whose column is nullable. This requires a
-    | migrated database whenever the types are generated.
+    | When enabled, the package reads the table of each resource's model. It
+    | uses the column types for fields without a cast, and adds "| null" to
+    | fields whose column is nullable. Without a migrated database, the
+    | types are generated from the casts alone and a warning is shown.
     |
     */
 
-    'nullable_from_database' => false,
+    'read_database' => true,
 
     /*
     |--------------------------------------------------------------------------

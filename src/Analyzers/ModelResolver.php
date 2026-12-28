@@ -3,16 +3,20 @@
 namespace ResourceTs\Analyzers;
 
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Support\Facades\Schema;
 use ReflectionClass;
 use ResourceTs\Attributes\Typescript;
+use ResourceTs\DTO\InferredType;
 use ResourceTs\Support\SourceFile;
+use ResourceTs\TypeMapper;
 
 /**
  * Finds the model behind a resource and what is known about its attributes.
  */
 class ModelResolver
 {
+    /** @var array<string, string> */
+    protected array $problems = [];
+
     /**
      * Resolve the model from the resource, or else from its parent classes.
      */
@@ -51,29 +55,83 @@ class ModelResolver
         $casts = $model->getCasts();
 
         // Eloquent handles its timestamps as dates without listing them as casts
-        if ($model instanceof Model && $model->usesTimestamps()) {
-            foreach (array_filter([$model->getCreatedAtColumn(), $model->getUpdatedAtColumn()]) as $column) {
-                $casts[$column] ??= 'datetime';
-            }
+        foreach ($this->timestamps($model) as $column) {
+            $casts[$column] ??= 'datetime';
         }
 
         return $casts;
     }
 
     /**
-     * List the nullable columns of the model's table.
+     * Read the types of the columns in the model's table.
      *
-     * @return string[]
+     * @return array<string, InferredType>
      */
-    public function nullableColumns(?object $model): array
+    public function columns(?object $model): array
     {
-        if (! $model instanceof Model || ! config('resource-ts.nullable_from_database', false)) {
+        if (! $model instanceof Model || ! config('resource-ts.read_database', true)) {
             return [];
         }
 
-        $columns = Schema::connection($model->getConnectionName())->getColumns($model->getTable());
+        $name = $model->getConnectionName() ?? config('database.default');
 
-        return array_column(array_filter($columns, fn (array $column) => $column['nullable']), 'name');
+        // Don't wait for the same unreachable database again
+        if (isset($this->problems[$name])) {
+            return [];
+        }
+
+        try {
+            $connection = $model->getConnection();
+            $columns = $connection->getSchemaBuilder()->getColumns($model->getTable());
+            $driver = $connection->getDriverName();
+        } catch (\Throwable $exception) {
+            $reason = ($exception->getPrevious() ?? $exception)->getMessage();
+            $this->problems[$name] = "Could not read the [{$name}] database: {$reason}";
+
+            return [];
+        }
+
+        if ($columns === []) {
+            $this->problems["{$name}.{$model->getTable()}"] = "Table [{$model->getTable()}] was not found in the [{$name}] database.";
+        }
+
+        $timestamps = $this->timestamps($model);
+        $types = [];
+
+        foreach ($columns as $column) {
+            // An accessor can return something else than the column holds
+            if ($model->hasAnyGetMutator($column['name'])) {
+                continue;
+            }
+
+            $types[$column['name']] = new InferredType(
+                TypeMapper::fromColumn($column['type_name'], $driver) ?? 'unknown',
+                // Laravel's migrations make timestamps nullable, but Eloquent always fills them
+                nullable: $column['nullable'] && ! in_array($column['name'], $timestamps, true),
+            );
+        }
+
+        return $types;
+    }
+
+    /**
+     * List what went wrong while reading the database.
+     *
+     * @return string[]
+     */
+    public function problems(): array
+    {
+        return array_values($this->problems);
+    }
+
+    /**
+     * @return string[]
+     */
+    protected function timestamps(object $model): array
+    {
+        return $model instanceof Model && $model->usesTimestamps()
+            ? array_filter([$model->getCreatedAtColumn(), $model->getUpdatedAtColumn()])
+            : [];
     }
 
     /**

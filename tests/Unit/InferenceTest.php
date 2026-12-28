@@ -10,6 +10,7 @@ use ResourceTs\Tests\Fixtures\App\AccountResource;
 use ResourceTs\Tests\Fixtures\App\ChildResource;
 use ResourceTs\Tests\Fixtures\App\InheritingResource;
 use ResourceTs\Tests\Fixtures\App\PatternsResource;
+use ResourceTs\Tests\Fixtures\Database\ColumnsResource;
 use ResourceTs\Tests\Fixtures\Gaps\RelationsResource;
 use ResourceTs\Tests\Fixtures\Models\Account;
 
@@ -86,20 +87,40 @@ it('includes fields from parent resources', function () {
     expect(declarations(ChildResource::class))->toBe(['parent: number', 'child: boolean']);
 });
 
-it('reads nullable columns from the database when enabled', function () {
+it('reads column types and nullability from the database', function () {
     config([
         'database.default' => 'testing',
         'database.connections.testing' => ['driver' => 'sqlite', 'database' => ':memory:'],
-        'resource-ts.nullable_from_database' => true,
     ]);
 
     Schema::create('accounts', function (Blueprint $table) {
         $table->id();
         $table->boolean('flag');
         $table->timestamp('closed_at')->nullable();
+        $table->string('name');
+        $table->text('bio')->nullable();
+        $table->integer('visits');
+        $table->string('nickname')->nullable();
+        $table->binary('avatar');
+        $table->timestamps();
     });
 
     expect(declarations(AccountResource::class))
         ->toContain('flag: boolean')
         ->toContain('closed_at?: string | null');
+
+    expect(declarations(ColumnsResource::class))->toBe([
+        'name: string',
+        'bio: string | null',
+        'visits: number',
+        'nickname: unknown',
+        'avatar: unknown',
+        'missing: unknown',
+        'has_bio?: string | null',
+        'created_at: string',
+    ]);
+
+    config(['resource-ts.read_database' => false]);
+
+    expect(declarations(ColumnsResource::class))->toContain('name: unknown', 'created_at: string');
 });
