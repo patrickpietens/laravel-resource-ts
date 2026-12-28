@@ -3,6 +3,7 @@
 namespace ResourceTs;
 
 use ResourceTs\DTO\ResourceDefinition;
+use ResourceTs\Support\TypeSyntax;
 
 class TypescriptGenerator
 {
@@ -25,10 +26,13 @@ class TypescriptGenerator
 
     /**
      * Generate a single TypeScript file for one resource definition.
+     *
+     * @param  string[]  $availableTypes  Names of the types that have a file of their own
      */
-    public function generateSingle(ResourceDefinition $definition): string
+    public function generateSingle(ResourceDefinition $definition, array $availableTypes = []): string
     {
         $output = $this->generateHeader();
+        $output .= $this->generateImports($definition, $availableTypes);
         $output .= $this->generateType($definition);
 
         return rtrim($output)."\n";
@@ -45,6 +49,31 @@ class TypescriptGenerator
 
 
         TS;
+    }
+
+    /**
+     * Import the other generated types that a definition refers to.
+     *
+     * @param  string[]  $availableTypes
+     */
+    protected function generateImports(ResourceDefinition $definition, array $availableTypes): string
+    {
+        $references = [];
+
+        foreach ($definition->fields as $field) {
+            array_push($references, ...TypeSyntax::references($field->typescriptType));
+        }
+
+        $imports = array_diff(array_intersect(array_unique($references), $availableTypes), [$definition->typeName]);
+        sort($imports);
+
+        if ($imports === []) {
+            return '';
+        }
+
+        $lines = array_map(fn (string $name) => "import type { {$name} } from './{$name}';", $imports);
+
+        return implode("\n", $lines)."\n\n";
     }
 
     /**

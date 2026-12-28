@@ -62,6 +62,19 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Nullable From Database
+    |--------------------------------------------------------------------------
+    |
+    | When enabled, the package reads the table of each resource's model and
+    | adds "| null" to fields whose column is nullable. This requires a
+    | migrated database whenever the types are generated.
+    |
+    */
+
+    'nullable_from_database' => false,
+
+    /*
+    |--------------------------------------------------------------------------
     | Strip Resource Suffix
     |--------------------------------------------------------------------------
     |

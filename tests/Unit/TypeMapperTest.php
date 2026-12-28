@@ -18,17 +18,17 @@ it('maps eloquent cast types to typescript types', function (string $cast, strin
     ['immutable_date', 'string'],
     ['immutable_datetime', 'string'],
     ['timestamp', 'number'],
-    ['array', 'unknown[]'],
+    ['array', 'unknown[] | Record<string, unknown>'],
     ['json', 'unknown'],
     ['object', 'Record<string, unknown>'],
-    ['collection', 'unknown[]'],
+    ['collection', 'unknown[] | Record<string, unknown>'],
     ['encrypted', 'string'],
     ['hashed', 'string'],
 ]);
 
 it('handles parameterized casts', function () {
-    expect(TypeMapper::fromCast('decimal:2'))->toBe('number');
-    expect(TypeMapper::fromCast('encrypted:array'))->toBe('string');
+    expect(TypeMapper::fromCast('decimal:2'))->toBe('string');
+    expect(TypeMapper::fromCast('encrypted:array'))->toBe('unknown[] | Record<string, unknown>');
 });
 
 it('returns unknown for unrecognized casts', function () {

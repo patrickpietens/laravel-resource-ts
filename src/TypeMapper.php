@@ -2,8 +2,24 @@
 
 namespace ResourceTs;
 
+use BackedEnum;
+use Illuminate\Database\Eloquent\Casts\AsArrayObject;
+use Illuminate\Database\Eloquent\Casts\AsCollection;
+use Illuminate\Database\Eloquent\Casts\AsEncryptedArrayObject;
+use Illuminate\Database\Eloquent\Casts\AsEncryptedCollection;
+use Illuminate\Database\Eloquent\Casts\AsEnumArrayObject;
+use Illuminate\Database\Eloquent\Casts\AsEnumCollection;
+use Illuminate\Database\Eloquent\Casts\AsStringable;
+use ResourceTs\DTO\InferredType;
+use ResourceTs\Support\TypeSyntax;
+
 class TypeMapper
 {
+    /**
+     * A PHP array serializes to a JSON list or object, depending on its keys.
+     */
+    public const JSON_ARRAY = 'unknown[] | Record<string, unknown>';
+
     /**
      * Eloquent cast types to TypeScript types.
      *
@@ -23,13 +39,26 @@ class TypeMapper
         'immutable_date' => 'string',
         'immutable_datetime' => 'string',
         'timestamp' => 'number',
-        'array' => 'unknown[]',
+        'array' => self::JSON_ARRAY,
         'json' => 'unknown',
         'object' => 'Record<string, unknown>',
-        'collection' => 'unknown[]',
-        'decimal' => 'number',
+        'collection' => self::JSON_ARRAY,
+        'decimal' => 'string',
         'encrypted' => 'string',
         'hashed' => 'string',
+    ];
+
+    /**
+     * Laravel's class-based casts to TypeScript types.
+     *
+     * @var array<class-string, string>
+     */
+    protected static array $classCastMap = [
+        AsArrayObject::class => self::JSON_ARRAY,
+        AsCollection::class => self::JSON_ARRAY,
+        AsEncryptedArrayObject::class => self::JSON_ARRAY,
+        AsEncryptedCollection::class => self::JSON_ARRAY,
+        AsStringable::class => 'string',
     ];
 
     /**
@@ -57,9 +86,44 @@ class TypeMapper
     public static function fromCast(string $cast): string
     {
         // Handle parameterized casts like "decimal:2" or "encrypted:array"
-        $baseCast = strtolower(explode(':', $cast)[0]);
+        [$baseCast, $parameter] = explode(':', $cast, 2) + [1 => ''];
 
-        return static::$castMap[$baseCast] ?? 'unknown';
+        if (enum_exists($baseCast)) {
+            return static::fromEnum($baseCast);
+        }
+
+        if (in_array($baseCast, [AsEnumCollection::class, AsEnumArrayObject::class], true)) {
+            $enumType = enum_exists($parameter) ? static::fromEnum($parameter) : 'unknown';
+
+            return (new InferredType($enumType))->toListType();
+        }
+
+        if (isset(static::$classCastMap[$baseCast])) {
+            return static::$classCastMap[$baseCast];
+        }
+
+        // An encrypted cast yields the type it decrypts to
+        if (strtolower($baseCast) === 'encrypted' && $parameter !== '') {
+            return static::fromCast($parameter);
+        }
+
+        return static::$castMap[strtolower($baseCast)] ?? 'unknown';
+    }
+
+    /**
+     * Map a backed enum to a union of its values.
+     */
+    public static function fromEnum(string $enum): string
+    {
+        // Enums without values cannot be serialized to JSON
+        if (! is_subclass_of($enum, BackedEnum::class) || $enum::cases() === []) {
+            return 'unknown';
+        }
+
+        return implode(' | ', array_map(
+            fn (BackedEnum $case) => TypeSyntax::literal($case->value),
+            $enum::cases(),
+        ));
     }
 
     /**
@@ -83,20 +147,6 @@ class TypeMapper
             return null;
         }
 
-        $cast = $casts[$property];
-
-        // Try the cast map first (handles simple casts like 'datetime', 'integer', etc.)
-        $mapped = static::fromCast($cast);
-
-        if ($mapped !== 'unknown') {
-            return $mapped;
-        }
-
-        // Class-based casts (e.g. AsCollection::class) contain backslashes
-        if (str_contains($cast, '\\') && class_exists($cast)) {
-            return 'unknown';
-        }
-
-        return $mapped;
+        return static::fromCast($casts[$property]);
     }
 }

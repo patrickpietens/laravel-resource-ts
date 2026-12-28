@@ -1,0 +1,80 @@
+<?php
+
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use ResourceTs\Analyzers\AttributeAnalyzer;
+use ResourceTs\Analyzers\ResourceAnalyzer;
+use ResourceTs\Analyzers\StaticAnalyzer;
+use ResourceTs\DTO\FieldDefinition;
+use ResourceTs\Tests\Fixtures\App\AccountResource;
+use ResourceTs\Tests\Fixtures\App\ChildResource;
+use ResourceTs\Tests\Fixtures\App\InheritingResource;
+use ResourceTs\Tests\Fixtures\App\PatternsResource;
+
+function declarations(string $resourceClass): array
+{
+    $definition = (new ResourceAnalyzer(new StaticAnalyzer, new AttributeAnalyzer))->analyze($resourceClass);
+
+    return array_map(fn (FieldDefinition $field) => $field->toDeclaration(), $definition->fields);
+}
+
+it('combines return statements and resolves casts from an imported mixin', function () {
+    expect(declarations(AccountResource::class))->toBe([
+        'flag: boolean',
+        'compact?: number',
+        'price?: string',
+        'secret?: unknown[] | Record<string, unknown>',
+        'status?: "draft" | "published"',
+        'status_value?: "draft" | "published" | null',
+        'statuses?: ("draft" | "published")[]',
+        'closed_at?: string',
+    ]);
+});
+
+it('infers optional, nullable and nested values', function () {
+    expect(declarations(PatternsResource::class))->toBe([
+        '"kebab-key": number',
+        'overridden?: string',
+        'coalesce_null: boolean | null',
+        'coalesce_value: boolean | string',
+        'when_default: number | string',
+        'when_null?: null',
+        'when_has?: boolean',
+        'when_counted?: number',
+        'when_pivot?: number',
+        'unless?: string',
+        'loaded_new?: CustomAccount',
+        'loaded_list?: CustomAccount[]',
+        'nested: { id: number; tags: string[]; extra?: number }',
+        'mixed_list: (string | null)[]',
+        'spread: number',
+        'merged: number',
+        'merged_when?: number',
+        'closed_at: string',
+        'overridden_list: Array<string | null>',
+        'overridden_null: string | null',
+    ]);
+});
+
+it('includes fields from parent resources', function () {
+    expect(declarations(InheritingResource::class))->toBe(['parent: number']);
+    expect(declarations(ChildResource::class))->toBe(['parent: number', 'child: boolean']);
+});
+
+it('reads nullable columns from the database when enabled', function () {
+    config([
+        'database.default' => 'testing',
+        'database.connections.testing' => ['driver' => 'sqlite', 'database' => ':memory:'],
+        'resource-ts.nullable_from_database' => true,
+    ]);
+
+    Schema::create('accounts', function (Blueprint $table) {
+        $table->id();
+        $table->boolean('flag');
+        $table->timestamp('closed_at')->nullable();
+    });
+
+    expect(declarations(AccountResource::class))
+        ->toContain('flag: boolean')
+        ->toContain('closed_at?: string | null');
+});

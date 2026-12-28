@@ -3,10 +3,12 @@
 namespace ResourceTs\Commands;
 
 use Illuminate\Console\Command;
+use Illuminate\Http\Resources\Json\JsonResource;
 use Illuminate\Support\Facades\File;
 use ResourceTs\Analyzers\AttributeAnalyzer;
 use ResourceTs\Analyzers\ResourceAnalyzer;
 use ResourceTs\Analyzers\StaticAnalyzer;
+use ResourceTs\DTO\ResourceDefinition;
 use ResourceTs\TypescriptGenerator;
 
 class GenerateTypescriptCommand extends Command
@@ -14,12 +16,29 @@ class GenerateTypescriptCommand extends Command
     public $signature = 'typescript:generate
                         {--output= : Output directory path (overrides config)}
                         {--resource= : Generate for a specific resource class only}
-                        {--separate-files : Generate a separate file for each resource type}';
+                        {--separate-files : Generate a separate file for each resource type}
+                        {--single-file : Write all types to a single file}';
 
     public $description = 'Generate TypeScript type definitions from Laravel API Resources';
 
     public function handle(): int
     {
+        if ($this->option('separate-files') && $this->option('single-file')) {
+            $this->components->error('The --separate-files and --single-file options cannot be combined.');
+
+            return self::FAILURE;
+        }
+
+        $separateFiles = ! $this->option('single-file')
+            && ($this->option('separate-files') || config('resource-ts.separate_files', false));
+
+        // The single file holds every type, so writing one resource would drop the others
+        if ($this->option('resource') !== null && ! $separateFiles) {
+            $this->components->error('The --resource option only works with separate files. Add --separate-files, or leave out --resource to generate all types.');
+
+            return self::FAILURE;
+        }
+
         $this->components->info('Generating TypeScript definitions...');
 
         $analyzer = new ResourceAnalyzer(
@@ -36,6 +55,12 @@ class GenerateTypescriptCommand extends Command
                 return self::FAILURE;
             }
 
+            if (! is_subclass_of($resourceClass, JsonResource::class)) {
+                $this->components->error("Class [{$resourceClass}] is not an API Resource.");
+
+                return self::FAILURE;
+            }
+
             $definitions = [$analyzer->analyze($resourceClass)];
         } else {
             $definitions = $analyzer->analyzeAll();
@@ -48,7 +73,11 @@ class GenerateTypescriptCommand extends Command
         }
 
         $generator = new TypescriptGenerator;
-        $separateFiles = $this->option('separate-files') || config('resource-ts.separate_files', false);
+        $typeNames = $analyzer->typeNames();
+
+        if ($this->reportNameConflicts($definitions, $typeNames)) {
+            return self::FAILURE;
+        }
 
         $outputPath = $this->option('output') ?? config('resource-ts.output.path');
         $outputFile = config('resource-ts.output.file');
@@ -59,7 +88,7 @@ class GenerateTypescriptCommand extends Command
         }
 
         if ($separateFiles) {
-            $this->generateSeparateFiles($generator, $definitions, $outputPath);
+            $this->generateSeparateFiles($generator, $definitions, $outputPath, array_values($typeNames));
         } else {
             $this->generateSingleFile($generator, $definitions, $outputPath, $outputFile);
         }
@@ -79,6 +108,43 @@ class GenerateTypescriptCommand extends Command
     }
 
     /**
+     * Report resources that would generate a type with the same name.
+     *
+     * Names are compared case-insensitively, as many file systems do.
+     *
+     * @param  ResourceDefinition[]  $definitions
+     * @param  array<string, string>  $typeNames
+     */
+    protected function reportNameConflicts(array $definitions, array $typeNames): bool
+    {
+        $classesByName = [];
+
+        foreach ($definitions as $definition) {
+            $typeNames[$definition->className] = $definition->typeName;
+        }
+
+        foreach ($typeNames as $class => $name) {
+            $classesByName[strtolower($name)][] = $class;
+        }
+
+        $hasConflicts = false;
+
+        foreach (array_unique(array_map(fn ($definition) => $definition->typeName, $definitions)) as $name) {
+            $classes = $classesByName[strtolower($name)];
+
+            if (count($classes) > 1) {
+                $hasConflicts = true;
+                $this->components->error(
+                    "Type name [{$name}] is used by more than one resource: ".implode(', ', $classes)
+                    .'. Set a unique name with #[Typescript(name: ...)].'
+                );
+            }
+        }
+
+        return $hasConflicts;
+    }
+
+    /**
      * Generate all types into a single file.
      */
     protected function generateSingleFile(TypescriptGenerator $generator, array $definitions, string $outputPath, string $outputFile): void
@@ -91,11 +157,14 @@ class GenerateTypescriptCommand extends Command
 
     /**
      * Generate a separate file for each resource definition.
+     *
+     * @param  ResourceDefinition[]  $definitions
+     * @param  string[]  $availableTypes
      */
-    protected function generateSeparateFiles(TypescriptGenerator $generator, array $definitions, string $outputPath): void
+    protected function generateSeparateFiles(TypescriptGenerator $generator, array $definitions, string $outputPath, array $availableTypes): void
     {
         foreach ($definitions as $definition) {
-            $typescript = $generator->generateSingle($definition);
+            $typescript = $generator->generateSingle($definition, $availableTypes);
             $filePath = $outputPath.'/'.$definition->typeName.'.d.ts';
 
             File::put($filePath, $typescript);

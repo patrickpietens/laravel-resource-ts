@@ -6,6 +6,7 @@ use ReflectionClass;
 use ResourceTs\Attributes\Typescript;
 use ResourceTs\Contracts\TypeInferrer;
 use ResourceTs\DTO\FieldDefinition;
+use ResourceTs\Support\TypeSyntax;
 
 class AttributeAnalyzer implements TypeInferrer
 {
@@ -28,8 +29,15 @@ class AttributeAnalyzer implements TypeInferrer
         $fields = [];
 
         foreach ($attribute->overrides as $name => $type) {
-            $nullable = str_contains($type, 'null');
-            $cleanType = $nullable ? trim(str_replace(['| null', 'null |', 'null'], '', $type)) : $type;
+            $members = TypeSyntax::splitUnion($type);
+            $nullable = in_array('null', $members, true);
+            $otherMembers = array_filter($members, fn (string $member) => $member !== 'null');
+
+            $cleanType = match (true) {
+                ! $nullable => $type,
+                $otherMembers === [] => 'null',
+                default => implode(' | ', $otherMembers),
+            };
 
             $fields[] = new FieldDefinition(
                 name: $name,

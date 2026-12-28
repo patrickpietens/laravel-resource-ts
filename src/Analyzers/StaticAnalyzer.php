@@ -7,19 +7,30 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Scalar;
 use PhpParser\NodeFinder;
-use PhpParser\ParserFactory;
-use ReflectionClass;
+use PhpParser\NodeTraverser;
+use PhpParser\NodeVisitor;
+use PhpParser\NodeVisitorAbstract;
+use ReflectionMethod;
 use ResourceTs\Contracts\TypeInferrer;
+use ResourceTs\DTO\ArrayShape;
 use ResourceTs\DTO\FieldDefinition;
+use ResourceTs\DTO\InferredType;
+use ResourceTs\Support\SourceFile;
+use ResourceTs\Support\TypeName;
 use ResourceTs\TypeMapper;
 
 class StaticAnalyzer implements TypeInferrer
 {
+    protected const MERGE_METHODS = ['merge', 'mergeWhen', 'mergeUnless', 'attributes'];
+
     protected NodeFinder $nodeFinder;
+
+    protected ModelResolver $modelResolver;
 
     public function __construct()
     {
         $this->nodeFinder = new NodeFinder;
+        $this->modelResolver = new ModelResolver;
     }
 
     /**
@@ -27,214 +38,437 @@ class StaticAnalyzer implements TypeInferrer
      */
     public function analyze(string $resourceClass): array
     {
-        $reflection = new ReflectionClass($resourceClass);
-        $filePath = $reflection->getFileName();
+        $model = $this->modelResolver->resolve($resourceClass);
 
-        if ($filePath === false) {
-            return [];
-        }
+        $context = new AnalysisContext(
+            resourceClass: $resourceClass,
+            declaringClass: $resourceClass,
+            casts: $this->modelResolver->casts($model),
+            nullableColumns: $this->modelResolver->nullableColumns($model),
+        );
 
-        $code = file_get_contents($filePath);
-        $parser = (new ParserFactory)->createForNewestSupportedVersion();
-        $ast = $parser->parse($code);
-
-        if ($ast === null) {
-            return [];
-        }
-
-        $toArrayMethod = $this->findToArrayMethod($ast);
-
-        if ($toArrayMethod === null) {
-            return [];
-        }
-
-        $casts = $this->resolveModelCasts($resourceClass);
-
-        return $this->extractFieldsFromMethod($toArrayMethod, $casts, $resourceClass);
+        return $this->inferToArrayShape($resourceClass, $context)->toFields();
     }
 
     /**
-     * Find the toArray method node in the AST.
-     *
-     * @param  Node[]  $ast
+     * Infer the shape returned by the toArray method a class declares or inherits.
      */
-    protected function findToArrayMethod(array $ast): ?Node\Stmt\ClassMethod
+    protected function inferToArrayShape(string $class, AnalysisContext $context): ArrayShape
+    {
+        if (! method_exists($class, 'toArray')) {
+            return ArrayShape::unknown();
+        }
+
+        $method = new ReflectionMethod($class, 'toArray');
+        $declaringClass = $method->getDeclaringClass()->getName();
+        $filePath = $method->getFileName();
+
+        // Laravel's own toArray methods depend on the data, not on the code
+        if ($filePath === false || str_starts_with($declaringClass, 'Illuminate\\')) {
+            return ArrayShape::unknown();
+        }
+
+        $node = $this->findMethodNode(SourceFile::parse($filePath), $method);
+
+        return $node === null
+            ? ArrayShape::unknown()
+            : $this->inferReturnedShape($node->stmts ?? [], $context->in($declaringClass));
+    }
+
+    /**
+     * Find the node of a reflected method, which may share its file with others.
+     */
+    protected function findMethodNode(SourceFile $source, ReflectionMethod $method): ?Node\Stmt\ClassMethod
     {
         /** @var Node\Stmt\ClassMethod|null */
-        return $this->nodeFinder->findFirst($ast, function (Node $node) {
+        return $this->nodeFinder->findFirst($source->nodes, function (Node $node) use ($method) {
             return $node instanceof Node\Stmt\ClassMethod
-                && $node->name->toString() === 'toArray';
+                && $node->name->toLowerString() === strtolower($method->getName())
+                && $node->getStartLine() <= $method->getStartLine()
+                && $node->getEndLine() === $method->getEndLine();
         });
     }
 
     /**
-     * Extract field definitions from the toArray method body.
+     * Collect the return statements of a function body, skipping nested functions and classes.
      *
-     * @param  array<string, string>  $casts
-     * @return FieldDefinition[]
+     * @param  Node[]  $statements
+     * @return Node\Stmt\Return_[]
      */
-    protected function extractFieldsFromMethod(
-        Node\Stmt\ClassMethod $method,
-        array $casts,
-        string $resourceClass,
-    ): array {
-        $fields = [];
+    protected function findReturns(array $statements): array
+    {
+        $visitor = new class extends NodeVisitorAbstract
+        {
+            /** @var Node\Stmt\Return_[] */
+            public array $returns = [];
 
-        // Find return statements that return arrays
-        $returnStmts = $this->nodeFinder->findInstanceOf(
-            $method->stmts ?? [],
-            Node\Stmt\Return_::class,
-        );
+            public function enterNode(Node $node): ?int
+            {
+                if ($node instanceof Node\FunctionLike || $node instanceof Node\Stmt\ClassLike) {
+                    return NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                }
 
-        foreach ($returnStmts as $returnStmt) {
-            if ($returnStmt->expr instanceof Expr\Array_) {
-                $fields = array_merge(
-                    $fields,
-                    $this->extractFieldsFromArray($returnStmt->expr, $casts, $resourceClass),
-                );
+                if ($node instanceof Node\Stmt\Return_) {
+                    $this->returns[] = $node;
+                }
+
+                return null;
             }
-        }
+        };
 
-        return $fields;
+        (new NodeTraverser($visitor))->traverse($statements);
+
+        return $visitor->returns;
     }
 
     /**
-     * Extract fields from an array expression node.
+     * Infer the combined shape of the arrays a function body returns.
      *
-     * @param  array<string, string>  $casts
-     * @return FieldDefinition[]
+     * @param  Node[]  $statements
      */
-    protected function extractFieldsFromArray(
-        Expr\Array_ $array,
-        array $casts,
-        string $resourceClass,
-    ): array {
-        $fields = [];
+    protected function inferReturnedShape(array $statements, AnalysisContext $context): ArrayShape
+    {
+        $shapes = [];
 
-        foreach ($array->items as $item) {
-            if ($item->key === null) {
-                continue;
-            }
+        foreach ($this->findReturns($statements) as $return) {
+            $shapes[] = $return->expr === null
+                ? ArrayShape::unknown()
+                : $this->inferShape($return->expr, $context);
+        }
 
-            // Only handle string keys
-            if (! $item->key instanceof Scalar\String_) {
-                continue;
-            }
+        return $shapes === [] ? ArrayShape::unknown() : ArrayShape::union(...$shapes);
+    }
 
-            $name = $item->key->value;
-            $result = $this->inferType($item->value, $casts, $resourceClass);
+    /**
+     * Infer the keys and value types of an expression that produces an array.
+     */
+    protected function inferShape(Expr $expr, AnalysisContext $context): ArrayShape
+    {
+        if ($expr instanceof Expr\Array_) {
+            return $this->inferArrayLiteralShape($expr, $context);
+        }
 
-            $fields[] = new FieldDefinition(
-                name: $name,
-                typescriptType: $result['type'],
-                optional: $result['optional'],
-                nullable: $result['nullable'],
+        if ($expr instanceof Expr\ArrowFunction) {
+            return $this->inferShape($expr->expr, $context);
+        }
+
+        if ($expr instanceof Expr\Closure) {
+            return $this->inferReturnedShape($expr->stmts, $context);
+        }
+
+        if ($expr instanceof Expr\Ternary && $expr->if !== null) {
+            return ArrayShape::union(
+                $this->inferShape($expr->if, $context),
+                $this->inferShape($expr->else, $context),
             );
         }
 
-        return $fields;
+        // $a + $b keeps the value of $a for keys they share
+        if ($expr instanceof Expr\BinaryOp\Plus) {
+            return $this->overlay(
+                $this->inferShape($expr->right, $context),
+                $this->inferShape($expr->left, $context),
+            );
+        }
+
+        if ($expr instanceof Expr\FuncCall
+            && $expr->name instanceof Node\Name
+            && $expr->name->toLowerString() === 'array_merge'
+            && ! $expr->isFirstClassCallable()
+        ) {
+            $shape = new ArrayShape;
+
+            foreach ($expr->getArgs() as $arg) {
+                $shape = $this->overlay($shape, $arg->unpack ? ArrayShape::unknown() : $this->inferShape($arg->value, $context));
+            }
+
+            return $shape;
+        }
+
+        // parent::toArray($request)
+        if ($expr instanceof Expr\StaticCall
+            && $expr->class instanceof Node\Name
+            && $expr->class->toLowerString() === 'parent'
+            && $expr->name instanceof Node\Identifier
+            && $expr->name->toLowerString() === 'toarray'
+        ) {
+            $parent = get_parent_class($context->declaringClass);
+
+            return $parent === false ? ArrayShape::unknown() : $this->inferToArrayShape($parent, $context);
+        }
+
+        return ArrayShape::unknown();
+    }
+
+    /**
+     * Lay one shape over another, as spreading or array_merge does.
+     */
+    protected function overlay(ArrayShape $base, ArrayShape $top): ArrayShape
+    {
+        $fields = $base->fields;
+
+        foreach ($top->fields as $name => $type) {
+            // An optional field may leave the one below it in place
+            $fields[$name] = $type->optional && isset($fields[$name])
+                ? InferredType::union($fields[$name], $type)->withOptional($fields[$name]->optional)
+                : $type;
+        }
+
+        return new ArrayShape($fields, $base->complete && $top->complete);
+    }
+
+    protected function inferArrayLiteralShape(Expr\Array_ $array, AnalysisContext $context): ArrayShape
+    {
+        $shape = new ArrayShape;
+
+        /** @var array<string, InferredType> $merged */
+        $merged = [];
+
+        foreach ($array->items as $item) {
+            if ($item->unpack) {
+                $shape = $this->overlay($shape, $this->inferShape($item->value, $context));
+
+                continue;
+            }
+
+            if ($item->key instanceof Scalar\String_) {
+                $name = $item->key->value;
+                $type = $this->inferType($item->value, $context);
+
+                // Laravel lets an earlier merge win from a later key
+                if (isset($merged[$name])) {
+                    $type = $merged[$name]->optional
+                        ? InferredType::union($merged[$name], $type)->withOptional($type->optional)
+                        : $merged[$name];
+                    unset($merged[$name]);
+                }
+
+                $shape = new ArrayShape([...$shape->fields, $name => $type], $shape->complete);
+
+                continue;
+            }
+
+            if ($item->key === null && $this->isMergeCall($item->value)) {
+                $mergeShape = $this->inferMergeShape($item->value, $context);
+
+                // Laravel keeps the existing value when a merged key is already present
+                $new = array_diff_key($mergeShape->fields, $shape->fields);
+                $merged = [...$merged, ...$new];
+                $shape = new ArrayShape([...$shape->fields, ...$new], $shape->complete && $mergeShape->complete);
+
+                continue;
+            }
+
+            $shape = new ArrayShape($shape->fields, false);
+        }
+
+        return $shape;
+    }
+
+    /**
+     * Check for $this->merge(...), $this->mergeWhen(...) and the like.
+     *
+     * @phpstan-assert-if-true Expr\MethodCall $expr
+     */
+    protected function isMergeCall(Expr $expr): bool
+    {
+        return $expr instanceof Expr\MethodCall
+            && $this->isThisExpr($expr->var)
+            && $expr->name instanceof Node\Identifier
+            && in_array($expr->name->toString(), self::MERGE_METHODS, true)
+            && ! $expr->isFirstClassCallable();
+    }
+
+    protected function inferMergeShape(Expr\MethodCall $call, AnalysisContext $context): ArrayShape
+    {
+        $method = $call->name instanceof Node\Identifier ? $call->name->toString() : '';
+
+        if ($method === 'attributes') {
+            return $this->inferAttributesShape($this->argument($call, 0, 'attributes'), $context);
+        }
+
+        $value = $this->argument($call, $method === 'merge' ? 0 : 1, 'value');
+        $shape = $value === null ? ArrayShape::unknown() : $this->inferShape($value, $context);
+
+        if ($method === 'merge') {
+            return $shape;
+        }
+
+        $default = $this->argument($call, 2, 'default');
+
+        return $default === null
+            ? $shape->optional()
+            : ArrayShape::union($shape, $this->inferShape($default, $context));
+    }
+
+    /**
+     * Infer the fields of $this->attributes(['name', 'email']).
+     */
+    protected function inferAttributesShape(?Expr $names, AnalysisContext $context): ArrayShape
+    {
+        if (! $names instanceof Expr\Array_) {
+            return ArrayShape::unknown();
+        }
+
+        $fields = [];
+        $complete = true;
+
+        foreach ($names->items as $item) {
+            if ($item->value instanceof Scalar\String_) {
+                $fields[$item->value->value] = $this->inferPropertyType($item->value->value, $context);
+            } else {
+                $complete = false;
+            }
+        }
+
+        return new ArrayShape($fields, $complete);
     }
 
     /**
      * Infer a TypeScript type from an expression node.
-     *
-     * @param  array<string, string>  $casts
-     * @return array{type: string, optional: bool, nullable: bool}
      */
-    protected function inferType(Expr $expr, array $casts, string $resourceClass): array
+    protected function inferType(Expr $expr, AnalysisContext $context): InferredType
     {
-        $optional = false;
-        $nullable = false;
-
         // $this->property
         if ($expr instanceof Expr\PropertyFetch && $this->isThisExpr($expr->var)) {
-            $property = $this->getPropertyName($expr);
-            if ($property !== null) {
-                $castType = TypeMapper::fromModelProperty($property, $casts);
+            return $expr->name instanceof Node\Identifier
+                ? $this->inferPropertyType($expr->name->toString(), $context)
+                : InferredType::unknown();
+        }
 
-                return [
-                    'type' => $castType ?? 'unknown',
-                    'optional' => false,
-                    'nullable' => false,
-                ];
-            }
+        // $this->status->value or $this->status?->value, for a property cast to an enum
+        if ($expr instanceof Expr\PropertyFetch || $expr instanceof Expr\NullsafePropertyFetch) {
+            return $this->inferEnumValueType($expr, $context);
         }
 
         // Explicit casts: (int), (string), (bool), (float), (double), (array)
         if ($expr instanceof Expr\Cast) {
-            return [
-                'type' => $this->inferCastType($expr),
-                'optional' => false,
-                'nullable' => false,
-            ];
+            return new InferredType($this->inferCastType($expr));
         }
 
         // Scalar literals
         if ($expr instanceof Scalar\Int_ || $expr instanceof Scalar\Float_) {
-            return ['type' => 'number', 'optional' => false, 'nullable' => false];
+            return new InferredType('number');
         }
 
         if ($expr instanceof Scalar\String_) {
-            return ['type' => 'string', 'optional' => false, 'nullable' => false];
+            return new InferredType('string');
         }
 
         // true, false, null
         if ($expr instanceof Expr\ConstFetch) {
-            $name = strtolower($expr->name->toString());
-
-            return match ($name) {
-                'true', 'false' => ['type' => 'boolean', 'optional' => false, 'nullable' => false],
-                'null' => ['type' => 'null', 'optional' => false, 'nullable' => true],
-                default => ['type' => 'unknown', 'optional' => false, 'nullable' => false],
+            return match ($expr->name->toLowerString()) {
+                'true', 'false' => new InferredType('boolean'),
+                'null' => new InferredType('null', nullable: true),
+                default => InferredType::unknown(),
             };
         }
 
         // SomeResource::make($this->relation) or SomeResource::collection($this->relations)
-        if ($expr instanceof Expr\StaticCall && $expr->class instanceof Node\Name) {
-            return $this->inferStaticCallType($expr, $resourceClass);
+        if ($expr instanceof Expr\StaticCall) {
+            return $this->inferStaticCallType($expr, $context);
         }
 
         // new SomeResource($this->relation)
         if ($expr instanceof Expr\New_ && $expr->class instanceof Node\Name) {
-            $className = $expr->class->toString();
-            $fqcn = $this->resolveClassName($className, $resourceClass);
-
-            if ($fqcn !== null && is_subclass_of($fqcn, JsonResource::class)) {
-                return [
-                    'type' => $this->resourceToTypeName($fqcn),
-                    'optional' => false,
-                    'nullable' => false,
-                ];
-            }
+            return $this->inferResourceType($expr->class, $expr, $context);
         }
 
         // $this->when(condition, value) / $this->whenHas(...) / $this->whenNotNull(...)
         if ($expr instanceof Expr\MethodCall && $this->isThisExpr($expr->var)) {
-            return $this->inferMethodCallType($expr, $casts, $resourceClass);
+            return $this->inferMethodCallType($expr, $context);
         }
 
-        // Ternary: condition ? a : b
+        // Ternary: condition ? a : b, or a ?: b
         if ($expr instanceof Expr\Ternary) {
-            return $this->inferTernaryType($expr, $casts, $resourceClass);
+            return InferredType::union(
+                $expr->if !== null
+                    ? $this->inferType($expr->if, $context)
+                    : $this->inferType($expr->cond, $context)->withoutNull(),
+                $this->inferType($expr->else, $context),
+            );
         }
 
         // Null coalescing: $a ?? $b
         if ($expr instanceof Expr\BinaryOp\Coalesce) {
-            $left = $this->inferType($expr->left, $casts, $resourceClass);
-
-            return [
-                'type' => $left['type'],
-                'optional' => false,
-                'nullable' => false,
-            ];
+            return InferredType::union(
+                $this->inferType($expr->left, $context)->withoutNull(),
+                $this->inferType($expr->right, $context),
+            );
         }
 
-        // Array literal []
         if ($expr instanceof Expr\Array_) {
-            return ['type' => 'unknown[]', 'optional' => false, 'nullable' => false];
+            return new InferredType($this->inferArrayType($expr, $context));
         }
 
-        return ['type' => 'unknown', 'optional' => $optional, 'nullable' => $nullable];
+        return InferredType::unknown();
+    }
+
+    /**
+     * Infer the type of a model attribute from its cast and column.
+     */
+    protected function inferPropertyType(string $property, AnalysisContext $context): InferredType
+    {
+        $type = TypeMapper::fromModelProperty($property, $context->casts) ?? 'unknown';
+
+        return new InferredType(
+            $type,
+            nullable: $type !== 'unknown' && in_array($property, $context->nullableColumns, true),
+        );
+    }
+
+    protected function inferEnumValueType(
+        Expr\PropertyFetch|Expr\NullsafePropertyFetch $expr,
+        AnalysisContext $context,
+    ): InferredType {
+        $isEnumValue = $expr->name instanceof Node\Identifier
+            && $expr->name->toString() === 'value'
+            && $expr->var instanceof Expr\PropertyFetch
+            && $expr->var->name instanceof Node\Identifier
+            && $this->isThisExpr($expr->var->var)
+            && enum_exists($context->casts[$expr->var->name->toString()] ?? '');
+
+        if (! $isEnumValue) {
+            return InferredType::unknown();
+        }
+
+        $type = $this->inferType($expr->var, $context);
+
+        return $expr instanceof Expr\NullsafePropertyFetch && $type->type !== 'unknown'
+            ? new InferredType($type->type, nullable: true)
+            : $type;
+    }
+
+    /**
+     * Infer the type of a nested array literal.
+     */
+    protected function inferArrayType(Expr\Array_ $array, AnalysisContext $context): string
+    {
+        if ($array->items === []) {
+            return 'unknown[]';
+        }
+
+        $isList = array_reduce(
+            $array->items,
+            fn (bool $carry, Node\ArrayItem $item) => $carry
+                && $item->key === null && ! $item->unpack && ! $this->isMergeCall($item->value),
+            true,
+        );
+
+        if ($isList) {
+            return InferredType::union(...array_map(
+                fn (Node\ArrayItem $item) => $this->inferType($item->value, $context),
+                $array->items,
+            ))->toListType();
+        }
+
+        $shape = $this->inferArrayLiteralShape($array, $context);
+
+        if ($shape->complete && $shape->fields !== []) {
+            return $shape->toInlineType();
+        }
+
+        return $shape->fields !== [] ? 'Record<string, unknown>' : TypeMapper::JSON_ARRAY;
     }
 
     /**
@@ -247,7 +481,7 @@ class StaticAnalyzer implements TypeInferrer
             $cast instanceof Expr\Cast\Double => 'number',
             $cast instanceof Expr\Cast\String_ => 'string',
             $cast instanceof Expr\Cast\Bool_ => 'boolean',
-            $cast instanceof Expr\Cast\Array_ => 'unknown[]',
+            $cast instanceof Expr\Cast\Array_ => TypeMapper::JSON_ARRAY,
             $cast instanceof Expr\Cast\Object_ => 'Record<string, unknown>',
             default => 'unknown',
         };
@@ -255,268 +489,156 @@ class StaticAnalyzer implements TypeInferrer
 
     /**
      * Infer type from static method calls like SomeResource::make() or ::collection().
-     *
-     * @return array{type: string, optional: bool, nullable: bool}
      */
-    protected function inferStaticCallType(Expr\StaticCall $call, string $resourceClass): array
+    protected function inferStaticCallType(Expr\StaticCall $call, AnalysisContext $context): InferredType
     {
-        $className = $call->class->toString();
-        $methodName = $call->name instanceof Node\Identifier ? $call->name->toString() : null;
-
-        if ($methodName === null) {
-            return ['type' => 'unknown', 'optional' => false, 'nullable' => false];
+        if (! $call->class instanceof Node\Name || ! $call->name instanceof Node\Identifier) {
+            return InferredType::unknown();
         }
 
-        $fqcn = $this->resolveClassName($className, $resourceClass);
-
-        if ($fqcn === null || ! is_subclass_of($fqcn, JsonResource::class)) {
-            return ['type' => 'unknown', 'optional' => false, 'nullable' => false];
-        }
-
-        $typeName = $this->resourceToTypeName($fqcn);
-
-        return match ($methodName) {
-            'make' => ['type' => $typeName, 'optional' => false, 'nullable' => false],
-            'collection' => ['type' => "{$typeName}[]", 'optional' => false, 'nullable' => false],
-            default => ['type' => 'unknown', 'optional' => false, 'nullable' => false],
+        return match ($call->name->toString()) {
+            'make' => $this->inferResourceType($call->class, $call, $context),
+            'collection' => $this->inferResourceType($call->class, $call, $context, isList: true),
+            default => InferredType::unknown(),
         };
+    }
+
+    /**
+     * Infer the type of a nested resource.
+     *
+     * Laravel omits a nested resource when the value it wraps is missing.
+     */
+    protected function inferResourceType(
+        Node\Name $name,
+        Expr\StaticCall|Expr\New_ $call,
+        AnalysisContext $context,
+        bool $isList = false,
+    ): InferredType {
+        $class = match ($name->toLowerString()) {
+            'self' => $context->declaringClass,
+            'static' => $context->resourceClass,
+            'parent' => (string) get_parent_class($context->declaringClass),
+            default => $name->toString(),
+        };
+
+        if (! is_subclass_of($class, JsonResource::class)) {
+            return InferredType::unknown();
+        }
+
+        $argument = $this->argument($call, 0, 'resource');
+        $wrapped = $argument === null ? InferredType::unknown() : $this->inferType($argument, $context);
+        $type = new InferredType(TypeName::for($class), $wrapped->optional, $wrapped->nullable);
+
+        return $isList ? new InferredType($type->withoutNull()->toListType(), $type->optional, $type->nullable) : $type;
     }
 
     /**
      * Infer type from $this->when(), $this->whenLoaded(), etc.
-     *
-     * @param  array<string, string>  $casts
-     * @return array{type: string, optional: bool, nullable: bool}
      */
-    protected function inferMethodCallType(
-        Expr\MethodCall $call,
-        array $casts,
-        string $resourceClass,
-    ): array {
-        $methodName = $call->name instanceof Node\Identifier ? $call->name->toString() : null;
+    protected function inferMethodCallType(Expr\MethodCall $call, AnalysisContext $context): InferredType
+    {
+        $method = $call->name instanceof Node\Identifier ? $call->name->toString() : null;
 
-        if ($methodName === null) {
-            return ['type' => 'unknown', 'optional' => false, 'nullable' => false];
+        if ($call->isFirstClassCallable()) {
+            return InferredType::unknown();
         }
 
-        return match ($methodName) {
-            // $this->when(condition, value)
-            'when' => $this->inferWhenType($call, $casts, $resourceClass),
-
-            // $this->whenLoaded('relation') or $this->whenLoaded('relation', callback)
-            'whenLoaded' => $this->inferWhenLoadedType($call, $casts, $resourceClass),
-
-            // $this->whenNotNull($this->property)
-            'whenNotNull' => $this->inferWhenNotNullType($call, $casts, $resourceClass),
-
-            default => ['type' => 'unknown', 'optional' => false, 'nullable' => false],
+        // Each entry holds the position of the value, and the type used when no value is given
+        [$position, $name, $fallback] = match ($method) {
+            'when', 'unless', 'whenPivotLoaded' => [1, 'value', null],
+            'whenPivotLoadedAs' => [2, 'value', null],
+            'whenNull', 'whenNotNull' => [0, 'value', null],
+            'whenHas', 'whenAppended' => [1, 'value', $this->inferNamedAttributeType($call, $context)],
+            'whenLoaded' => [1, 'value', null],
+            'whenCounted' => [1, 'value', new InferredType('number')],
+            'whenExistsLoaded' => [1, 'value', new InferredType('boolean')],
+            'whenAggregated' => [3, 'value', null],
+            'transform' => [1, 'callback', null],
+            default => [null, '', null],
         };
+
+        if ($position === null) {
+            return InferredType::unknown();
+        }
+
+        $value = $this->argument($call, $position, $name);
+        $type = $value === null
+            ? ($fallback ?? InferredType::unknown())
+            : $this->inferValueType($value, $context);
+
+        // These treat an explicit null as "no value" and pass the loaded value through
+        if (in_array($method, ['whenLoaded', 'whenCounted', 'whenAggregated'], true) && $type->type === 'null') {
+            $type = $fallback ?? InferredType::unknown();
+        }
+
+        if ($method === 'whenNotNull') {
+            $type = $type->withoutNull();
+        } elseif ($method === 'whenNull') {
+            $type = new InferredType('null', nullable: true);
+        }
+
+        $default = $this->argument($call, $position + 1, 'default');
+
+        return $default === null
+            ? $type->withOptional()
+            : InferredType::union($type, $this->inferValueType($default, $context));
     }
 
     /**
-     * Infer type from $this->when(condition, value).
-     *
-     * @param  array<string, string>  $casts
-     * @return array{type: string, optional: bool, nullable: bool}
+     * Infer the type of the attribute named in $this->whenHas('name').
      */
-    protected function inferWhenType(
-        Expr\MethodCall $call,
-        array $casts,
-        string $resourceClass,
-    ): array {
-        $args = $call->getArgs();
+    protected function inferNamedAttributeType(Expr\MethodCall $call, AnalysisContext $context): InferredType
+    {
+        $name = $this->argument($call, 0, 'attribute');
 
-        // when(condition, value) - the value is the second argument
-        if (count($args) >= 2) {
-            $valueExpr = $args[1]->value;
-
-            // If the value is a closure, we can't easily infer the type
-            if ($valueExpr instanceof Expr\Closure || $valueExpr instanceof Expr\ArrowFunction) {
-                $returnType = $this->inferClosureReturnType($valueExpr, $casts, $resourceClass);
-
-                return ['type' => $returnType, 'optional' => true, 'nullable' => false];
-            }
-
-            $result = $this->inferType($valueExpr, $casts, $resourceClass);
-
-            return ['type' => $result['type'], 'optional' => true, 'nullable' => $result['nullable']];
-        }
-
-        return ['type' => 'unknown', 'optional' => true, 'nullable' => false];
+        return $name instanceof Scalar\String_
+            ? $this->inferPropertyType($name->value, $context)
+            : InferredType::unknown();
     }
 
     /**
-     * Infer type from $this->whenLoaded('relation', ...).
-     *
-     * @param  array<string, string>  $casts
-     * @return array{type: string, optional: bool, nullable: bool}
+     * Infer the type of a value that Laravel calls first when it is a closure.
      */
-    protected function inferWhenLoadedType(
-        Expr\MethodCall $call,
-        array $casts,
-        string $resourceClass,
-    ): array {
-        $args = $call->getArgs();
-
-        // whenLoaded('relation', callback) - try to infer from callback
-        if (count($args) >= 2) {
-            $valueExpr = $args[1]->value;
-
-            if ($valueExpr instanceof Expr\Closure || $valueExpr instanceof Expr\ArrowFunction) {
-                $returnType = $this->inferClosureReturnType($valueExpr, $casts, $resourceClass);
-
-                return ['type' => $returnType, 'optional' => true, 'nullable' => false];
-            }
-
-            $result = $this->inferType($valueExpr, $casts, $resourceClass);
-
-            return ['type' => $result['type'], 'optional' => true, 'nullable' => $result['nullable']];
+    protected function inferValueType(Expr $expr, AnalysisContext $context): InferredType
+    {
+        if ($expr instanceof Expr\ArrowFunction) {
+            return $this->inferType($expr->expr, $context);
         }
 
-        // whenLoaded('relation') with no callback - type depends on the relation
-        return ['type' => 'unknown', 'optional' => true, 'nullable' => false];
-    }
-
-    /**
-     * Infer type from $this->whenNotNull($this->property).
-     *
-     * @param  array<string, string>  $casts
-     * @return array{type: string, optional: bool, nullable: bool}
-     */
-    protected function inferWhenNotNullType(
-        Expr\MethodCall $call,
-        array $casts,
-        string $resourceClass,
-    ): array {
-        $args = $call->getArgs();
-
-        if (count($args) >= 1) {
-            $result = $this->inferType($args[0]->value, $casts, $resourceClass);
-
-            return ['type' => $result['type'], 'optional' => true, 'nullable' => false];
+        if (! $expr instanceof Expr\Closure) {
+            return $this->inferType($expr, $context);
         }
 
-        return ['type' => 'unknown', 'optional' => true, 'nullable' => false];
-    }
-
-    /**
-     * Attempt to infer the return type of a closure or arrow function.
-     *
-     * @param  array<string, string>  $casts
-     */
-    protected function inferClosureReturnType(
-        Expr\Closure|Expr\ArrowFunction $closure,
-        array $casts,
-        string $resourceClass,
-    ): string {
-        // Arrow function: fn() => expr
-        if ($closure instanceof Expr\ArrowFunction) {
-            $result = $this->inferType($closure->expr, $casts, $resourceClass);
-
-            return $result['type'];
-        }
-
-        // Regular closure: look for return statements
-        $returnStmts = $this->nodeFinder->findInstanceOf(
-            $closure->stmts ?? [],
-            Node\Stmt\Return_::class,
+        $types = array_map(
+            fn (Node\Stmt\Return_ $return) => $return->expr === null
+                ? new InferredType('null', nullable: true)
+                : $this->inferType($return->expr, $context),
+            $this->findReturns($expr->stmts),
         );
 
-        if (count($returnStmts) === 1 && $returnStmts[0]->expr !== null) {
-            $result = $this->inferType($returnStmts[0]->expr, $casts, $resourceClass);
-
-            return $result['type'];
-        }
-
-        return 'unknown';
+        return $types === [] ? InferredType::unknown() : InferredType::union(...$types);
     }
 
     /**
-     * Infer type from a ternary expression.
-     *
-     * @param  array<string, string>  $casts
-     * @return array{type: string, optional: bool, nullable: bool}
+     * Get a call argument by position or name.
      */
-    protected function inferTernaryType(
-        Expr\Ternary $expr,
-        array $casts,
-        string $resourceClass,
-    ): array {
-        $ifResult = $expr->if !== null
-            ? $this->inferType($expr->if, $casts, $resourceClass)
-            : $this->inferType($expr->cond, $casts, $resourceClass);
-
-        $elseResult = $this->inferType($expr->else, $casts, $resourceClass);
-
-        // If both sides are the same type, use that
-        if ($ifResult['type'] === $elseResult['type']) {
-            return [
-                'type' => $ifResult['type'],
-                'optional' => false,
-                'nullable' => $ifResult['nullable'] || $elseResult['nullable'],
-            ];
-        }
-
-        // Otherwise create a union
-        $types = array_unique([$ifResult['type'], $elseResult['type']]);
-
-        return [
-            'type' => implode(' | ', $types),
-            'optional' => false,
-            'nullable' => $ifResult['nullable'] || $elseResult['nullable'],
-        ];
-    }
-
-    /**
-     * Resolve model casts for a given resource class.
-     *
-     * @return array<string, string>
-     */
-    protected function resolveModelCasts(string $resourceClass): array
+    protected function argument(Expr\CallLike $call, int $position, string $name): ?Expr
     {
-        if (! config('resource-ts.auto_discover_models', true)) {
-            return [];
+        if ($call->isFirstClassCallable()) {
+            return null;
         }
 
-        // Check for #[Typescript(model: ...)] attribute
-        $reflection = new ReflectionClass($resourceClass);
-        $attributes = $reflection->getAttributes(\ResourceTs\Attributes\Typescript::class);
+        foreach ($call->getArgs() as $index => $arg) {
+            if ($arg->unpack) {
+                return null;
+            }
 
-        $modelClass = null;
-
-        if (! empty($attributes)) {
-            $instance = $attributes[0]->newInstance();
-            $modelClass = $instance->model;
-        }
-
-        // Try to guess from @mixin docblock
-        if ($modelClass === null) {
-            $docComment = $reflection->getDocComment();
-            if ($docComment !== false && preg_match('/@mixin\s+([\w\\\\]+)/', $docComment, $matches)) {
-                $modelClass = $matches[1];
-
-                // Resolve relative class names
-                if (! class_exists($modelClass)) {
-                    $namespace = $reflection->getNamespaceName();
-                    $fqcn = $namespace.'\\'.$modelClass;
-                    if (class_exists($fqcn)) {
-                        $modelClass = $fqcn;
-                    }
-                }
+            if ($arg->name === null ? $index === $position : $arg->name->toString() === $name) {
+                return $arg->value;
             }
         }
 
-        if ($modelClass === null || ! class_exists($modelClass)) {
-            return [];
-        }
-
-        try {
-            $model = new $modelClass;
-
-            return method_exists($model, 'getCasts') ? $model->getCasts() : [];
-        } catch (\Throwable) {
-            return [];
-        }
+        return null;
     }
 
     /**
@@ -525,79 +647,5 @@ class StaticAnalyzer implements TypeInferrer
     protected function isThisExpr(Expr $expr): bool
     {
         return $expr instanceof Expr\Variable && $expr->name === 'this';
-    }
-
-    /**
-     * Get the property name from a property fetch expression.
-     */
-    protected function getPropertyName(Expr\PropertyFetch $expr): ?string
-    {
-        if ($expr->name instanceof Node\Identifier) {
-            return $expr->name->toString();
-        }
-
-        return null;
-    }
-
-    /**
-     * Resolve a short class name to its FQCN using the resource class file's use statements.
-     */
-    protected function resolveClassName(string $shortName, string $contextClass): ?string
-    {
-        // Already fully qualified
-        if (class_exists($shortName)) {
-            return $shortName;
-        }
-
-        $reflection = new ReflectionClass($contextClass);
-        $filePath = $reflection->getFileName();
-
-        if ($filePath === false) {
-            return null;
-        }
-
-        $code = file_get_contents($filePath);
-        $parser = (new ParserFactory)->createForNewestSupportedVersion();
-        $ast = $parser->parse($code);
-
-        if ($ast === null) {
-            return null;
-        }
-
-        // Search use statements
-        $useStatements = $this->nodeFinder->findInstanceOf($ast, Node\Stmt\Use_::class);
-
-        foreach ($useStatements as $use) {
-            foreach ($use->uses as $useUse) {
-                $alias = $useUse->alias?->toString() ?? $useUse->name->getLast();
-
-                if ($alias === $shortName) {
-                    $fqcn = $useUse->name->toString();
-
-                    return class_exists($fqcn) ? $fqcn : null;
-                }
-            }
-        }
-
-        // Try same namespace
-        $namespace = $reflection->getNamespaceName();
-        $fqcn = $namespace.'\\'.$shortName;
-
-        return class_exists($fqcn) ? $fqcn : null;
-    }
-
-    /**
-     * Convert a resource FQCN to a TypeScript type name reference.
-     */
-    protected function resourceToTypeName(string $resourceClass): string
-    {
-        $shortName = class_basename($resourceClass);
-        $stripSuffix = config('resource-ts.strip_resource_suffix', true);
-
-        if ($stripSuffix && str_ends_with($shortName, 'Resource')) {
-            $shortName = substr($shortName, 0, -8);
-        }
-
-        return $shortName;
     }
 }
