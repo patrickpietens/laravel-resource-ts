@@ -193,7 +193,7 @@ return [
 # Generate all resources
 php artisan typescript:generate
 
-# Generate for a specific resource
+# Generate for a specific resource (only with separate files)
 php artisan typescript:generate --resource="App\Http\Resources\UserResource"
 
 # Write to a custom output directory

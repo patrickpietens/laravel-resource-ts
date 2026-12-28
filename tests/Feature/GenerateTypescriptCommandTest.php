@@ -47,6 +47,31 @@ it('writes a single file without imports', function () {
         ->not->toContain('import');
 });
 
+it('keeps the single file intact when asked for one resource', function (bool $separateFiles, array $options) {
+    config(['resource-ts.separate_files' => $separateFiles]);
+
+    $this->artisan('typescript:generate', ['--single-file' => true])->assertSuccessful();
+    $before = File::get($this->output.'/resources.d.ts');
+
+    $this->artisan('typescript:generate', ['--resource' => PatternsResource::class, ...$options])->assertFailed();
+
+    expect(File::get($this->output.'/resources.d.ts'))->toBe($before);
+})->with([
+    'option' => [true, ['--single-file' => true]],
+    'config' => [false, []],
+]);
+
+it('generates one resource with --separate-files when the config uses a single file', function () {
+    config(['resource-ts.separate_files' => false]);
+
+    $this->artisan('typescript:generate', [
+        '--resource' => PatternsResource::class,
+        '--separate-files' => true,
+    ])->assertSuccessful();
+
+    expect(File::exists($this->output.'/Patterns.d.ts'))->toBeTrue();
+});
+
 it('fails without writing files when type names conflict', function (array $options) {
     config(['resource-ts.paths' => [__DIR__.'/../Fixtures/Conflicts']]);
 

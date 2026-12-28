@@ -29,6 +29,16 @@ class GenerateTypescriptCommand extends Command
             return self::FAILURE;
         }
 
+        $separateFiles = ! $this->option('single-file')
+            && ($this->option('separate-files') || config('resource-ts.separate_files', false));
+
+        // The single file holds every type, so writing one resource would drop the others
+        if ($this->option('resource') !== null && ! $separateFiles) {
+            $this->components->error('The --resource option only works with separate files. Add --separate-files, or leave out --resource to generate all types.');
+
+            return self::FAILURE;
+        }
+
         $this->components->info('Generating TypeScript definitions...');
 
         $analyzer = new ResourceAnalyzer(
@@ -63,9 +73,6 @@ class GenerateTypescriptCommand extends Command
         }
 
         $generator = new TypescriptGenerator;
-        $separateFiles = ! $this->option('single-file')
-            && ($this->option('separate-files') || config('resource-ts.separate_files', false));
-
         $typeNames = $analyzer->typeNames();
 
         if ($this->reportNameConflicts($definitions, $typeNames)) {
