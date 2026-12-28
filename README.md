@@ -4,7 +4,7 @@
 [![GitHub Tests Action Status](https://img.shields.io/github/actions/workflow/status/patrickpietens/laravel-resource-ts/run-tests.yml?branch=main&label=tests&style=flat-square)](https://github.com/patrickpietens/laravel-resource-ts/actions?query=workflow%3Arun-tests+branch%3Amain)
 [![Total Downloads](https://img.shields.io/packagist/dt/patrickpietens/laravel-resource-ts.svg?style=flat-square)](https://packagist.org/packages/patrickpietens/laravel-resource-ts)
 
-Transform your Laravel API Resources into TypeScript type definitions. The package uses a hybrid approach: static analysis of your `toArray()` methods handles common patterns automatically, while PHP 8 attributes let you take over for anything the analyzer can't infer.
+Transform your Laravel API Resources into TypeScript type definitions. It reads your `toArray()` methods, your models' casts and your database columns to infer the types, and a PHP attribute lets you take over for anything it can't infer.
 
 ## Requirements
 
@@ -17,7 +17,7 @@ Transform your Laravel API Resources into TypeScript type definitions. The packa
 composer require patrickpietens/laravel-resource-ts --dev
 ```
 
-Publish the config file:
+If you want to change the defaults, publish the config file:
 
 ```bash
 php artisan vendor:publish --tag="resource-ts-config"
@@ -72,9 +72,9 @@ export type User = {
 
 ## How it works
 
-The package uses two strategies to determine TypeScript types, applied in order of precedence:
+The package determines types in two steps, and you can override the result:
 
-### 1. Static analysis (automatic)
+### 1. Static analysis
 
 The analyzer parses your `toArray()` method's AST and infers types from:
 
@@ -88,11 +88,11 @@ The analyzer parses your `toArray()` method's AST and infers types from:
 | `42` (int literal) | `number` |
 | `true` / `false` | `boolean` |
 | `null` | `null` |
-| `SomeResource::make(...)` | `Some` (nested type) |
+| `SomeResource::make($this->relation)` | `Some \| null` (nested type) |
 | `SomeResource::collection(...)` | `Some[]` (array of nested type) |
 | `['id' => 1]` (nested array) | `{ id: number }` |
 | `$this->when(...)`, `whenLoaded(...)`, `whenHas(...)`, etc. | optional field (`?`), or a union when a default is given |
-| `new SomeResource($this->whenLoaded(...))` | optional field (`?`) |
+| `new SomeResource($this->whenLoaded(...))` | `Some \| null`, optional field (`?`) |
 | `$this->merge([...])`, `...parent::toArray($request)` | the merged fields |
 | `$this->mergeWhen(...)` | the merged fields, optional (`?`) |
 | `$this->field` (with a model) | inferred from `$casts`, or else from the database column |
@@ -103,7 +103,7 @@ A single nested resource, such as `UserResource::make($this->owner)`, gets `| nu
 
 ### 2. Model inference
 
-When you specify the underlying model (via attribute or `@mixin` docblock), the package reads the model's `$casts` array to infer types for `$this->property` accesses:
+When you specify the underlying model (via attribute or `@mixin` docblock), the package infers the types of `$this->property` accesses from the model. It uses the model's casts first:
 
 | Eloquent cast | TypeScript type |
 |---|---|
@@ -113,26 +113,40 @@ When you specify the underlying model (via attribute or `@mixin` docblock), the 
 | `boolean`, `bool` | `boolean` |
 | `date`, `datetime` | `string` |
 | `timestamp` | `number` |
-| `created_at`, `updated_at` (no cast needed) | `string` |
 | `array`, `collection` | `unknown[] \| Record<string, unknown>` |
 | `object` | `Record<string, unknown>` |
 | `encrypted:array`, etc. | the type of the decrypted value |
 | backed enum | union of its values, e.g. `"draft" \| "published"` |
 
-For attributes without a cast, the package reads the column type from the model's table. It follows what PHP reads from the database, so an uncast `tinyint(1)` in MySQL is a `number`, and a JSON column without a cast is a `string`. Nullable columns get `| null`, with or without a cast, except for `created_at` and `updated_at`, which Eloquent always fills. Attributes with an accessor only use their cast.
+Attributes without a cast get their type from the column in the model's table:
 
-This works with SQLite, MySQL, MariaDB and PostgreSQL, and needs a migrated database when you generate types. For SQL Server, only `| null` on fields with a cast is added. If the database can't be read, the command shows a warning and uses the casts alone. Set `read_database` to `false` to never read the database.
+| Column | TypeScript type |
+|---|---|
+| integers, including `tinyint(1)` in MySQL and SQLite | `number` |
+| `float`, `double` | `number` (`string` in PostgreSQL before PHP 8.4) |
+| `decimal` | `string` (`number` in SQLite) |
+| `boolean` in PostgreSQL | `boolean` |
+| text, dates, times, enums, UUIDs, JSON | `string` |
+| binary and other types | `unknown` |
 
-### 3. Attribute overrides (explicit)
+These are the types PHP reads from the database. To get a `boolean` from a `tinyint(1)`, or an object from a JSON column, add a cast to the model.
 
-When static analysis can't determine a type (or gets it wrong), use the `#[Typescript]` attribute:
+- Nullable columns get `| null`, with or without a cast.
+- `created_at` and `updated_at` are always `string`, because Eloquent always fills them.
+- Attributes with an accessor only use their cast, because an accessor can return anything.
+
+Reading columns works with SQLite, MySQL, MariaDB and PostgreSQL, and needs a migrated database when you generate types. If the database can't be read, for example in a build step, the command shows a warning and uses the casts alone. The types can then differ from the ones you generate locally, so generate them where the database is available and commit them. Set `read_database` to `false` to never read the database.
+
+### 3. Attribute overrides
+
+When the package can't determine a type, or gets it wrong, use the `#[Typescript]` attribute:
 
 ```php
 use ResourceTs\Attributes\Typescript;
 
 #[Typescript(
     name: 'User',                                       // custom TS type name
-    model: \App\Models\User::class,                     // model for cast inference
+    model: \App\Models\User::class,                     // model for casts and columns
     overrides: ['metadata' => 'Record<string, string>'], // override specific fields
     exclude: ['internal_field'],                         // exclude fields from output
 )]
@@ -145,7 +159,7 @@ class UserResource extends JsonResource
 All attribute parameters are optional. You can use any combination:
 
 ```php
-// Just specify the model for cast inference
+// Just specify the model
 #[Typescript(model: User::class)]
 class UserResource extends JsonResource { ... }
 
@@ -183,7 +197,7 @@ return [
         app_path('Http/Resources'),
     ],
 
-    // Use model $casts for type inference
+    // Use the model's casts and columns for type inference
     'auto_discover_models' => true,
 
     // Read column types and "| null" from the database (requires a migrated database)
@@ -215,6 +229,16 @@ php artisan typescript:generate --single-file
 ```
 
 Type names must be unique. When two resources share a name, the command fails; rename one with `#[Typescript(name: ...)]`.
+
+## Known limitations
+
+- A `toArray()` that returns a variable, and a `ResourceCollection` class, become `Record<string, unknown>`. The command warns about them.
+- Comparisons, `match` and method calls such as `$this->created_at->toISOString()` become `unknown`. Cast the value, for example with `(string)`, or add an override.
+- SQL Server column types aren't read.
+
+## Upgrading from v0.1
+
+The `read_database` setting replaces `nullable_from_database` and is on by default, so nullable columns now get `| null`. If you published the config file, replace the old setting.
 
 ## Testing
 
