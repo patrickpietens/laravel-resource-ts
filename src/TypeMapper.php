@@ -111,6 +111,30 @@ class TypeMapper
     }
 
     /**
+     * Map a database column to the type of the value PHP reads from it.
+     */
+    public static function fromColumn(string $typeName, string $driver): ?string
+    {
+        // SQL Server returns numbers as strings or numbers, depending on the connection's options
+        if (! in_array($driver, ['sqlite', 'mysql', 'mariadb', 'pgsql'], true)) {
+            return null;
+        }
+
+        return match (strtolower($typeName)) {
+            'tinyint', 'smallint', 'mediumint', 'int', 'integer', 'bigint', 'int2', 'int4', 'int8' => 'number',
+            'float', 'double', 'real' => 'number',
+            // PostgreSQL's floats are strings before PHP 8.4
+            'float4', 'float8' => PHP_VERSION_ID >= 80400 ? 'number' : 'string',
+            'decimal', 'numeric' => $driver === 'sqlite' ? 'number' : 'string',
+            'bool' => 'boolean',
+            'char', 'bpchar', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext', 'enum', 'set' => 'string',
+            'json', 'jsonb', 'uuid', 'inet', 'inet4', 'inet6', 'cidr', 'macaddr', 'macaddr8' => 'string',
+            'date', 'time', 'timetz', 'datetime', 'timestamp', 'timestamptz', 'year' => 'string',
+            default => null,
+        };
+    }
+
+    /**
      * Map a backed enum to a union of its values.
      */
     public static function fromEnum(string $enum): string

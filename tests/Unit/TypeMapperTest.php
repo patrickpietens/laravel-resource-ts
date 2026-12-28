@@ -31,6 +31,22 @@ it('handles parameterized casts', function () {
     expect(TypeMapper::fromCast('encrypted:array'))->toBe('unknown[] | Record<string, unknown>');
 });
 
+it('maps database columns to what php reads from them', function (string $type, string $driver, ?string $expected) {
+    expect(TypeMapper::fromColumn($type, $driver))->toBe($expected);
+})->with([
+    ['bigint', 'mysql', 'number'],
+    ['tinyint', 'mariadb', 'number'],
+    ['decimal', 'mysql', 'string'],
+    ['numeric', 'pgsql', 'string'],
+    ['numeric', 'sqlite', 'number'],
+    ['bool', 'pgsql', 'boolean'],
+    ['float8', 'pgsql', PHP_VERSION_ID >= 80400 ? 'number' : 'string'],
+    ['jsonb', 'pgsql', 'string'],
+    ['timestamptz', 'pgsql', 'string'],
+    ['bytea', 'pgsql', null],
+    ['int', 'sqlsrv', null],
+]);
+
 it('returns unknown for unrecognized casts', function () {
     expect(TypeMapper::fromCast('custom_cast'))->toBe('unknown');
 });
