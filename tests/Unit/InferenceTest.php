@@ -10,6 +10,8 @@ use ResourceTs\Tests\Fixtures\App\AccountResource;
 use ResourceTs\Tests\Fixtures\App\ChildResource;
 use ResourceTs\Tests\Fixtures\App\InheritingResource;
 use ResourceTs\Tests\Fixtures\App\PatternsResource;
+use ResourceTs\Tests\Fixtures\Gaps\RelationsResource;
+use ResourceTs\Tests\Fixtures\Models\Account;
 
 function declarations(string $resourceClass): array
 {
@@ -43,7 +45,7 @@ it('infers optional, nullable and nested values', function () {
         'when_counted?: number',
         'when_pivot?: number',
         'unless?: string',
-        'loaded_new?: CustomAccount',
+        'loaded_new?: CustomAccount | null',
         'loaded_list?: CustomAccount[]',
         'nested: { id: number; tags: string[]; extra?: number }',
         'mixed_list: (string | null)[]',
@@ -54,6 +56,29 @@ it('infers optional, nullable and nested values', function () {
         'overridden_list: Array<string | null>',
         'overridden_null: string | null',
     ]);
+});
+
+it('allows null for single relations, but not for lists or the model itself', function () {
+    expect(declarations(RelationsResource::class))->toBe([
+        'owner: CustomAccount | null',
+        'new_owner: CustomAccount | null',
+        'loaded_owner?: CustomAccount | null',
+        'loaded_accounts?: CustomAccount[]',
+        'accounts: CustomAccount[]',
+        'same: CustomAccount',
+        'fixed: CustomAccount',
+        'created_at: string',
+        'updated_at: string',
+    ]);
+});
+
+it('matches the json laravel returns for empty relations', function () {
+    $account = (new Account)->setRelation('owner', null)->setRelation('accounts', collect());
+
+    expect((new RelationsResource($account))->resolve(request()))
+        ->loaded_owner->toBeNull()
+        ->and(json_decode((new RelationsResource($account))->toJson(), true))
+        ->toMatchArray(['owner' => null, 'new_owner' => null, 'loaded_owner' => null, 'loaded_accounts' => []]);
 });
 
 it('includes fields from parent resources', function () {

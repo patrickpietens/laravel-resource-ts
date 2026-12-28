@@ -61,7 +61,7 @@ export type User = {
   email: string;
   is_admin: boolean;
   posts: Post[];
-  profile?: Profile;
+  profile?: Profile | null;
 };
 ```
 
@@ -92,7 +92,9 @@ The analyzer parses your `toArray()` method's AST and infers types from:
 | `$this->mergeWhen(...)` | the merged fields, optional (`?`) |
 | `$this->field` (with model casts) | inferred from `$casts` |
 
-When `toArray()` has several `return` statements, fields that are missing from any of them become optional. Keys that can't be determined, such as `...$this->extra()`, are left out; add them with an override.
+When `toArray()` has several `return` statements, fields that are missing from any of them become optional. Keys that can't be determined, such as `...$this->extra()`, are left out; add them with an override. The command warns about resources with missing fields and about fields it can only type as `unknown`.
+
+A single nested resource, such as `UserResource::make($this->owner)`, gets `| null` because the relation can be empty. If it never is, override the type: `overrides: ['owner' => 'User']`.
 
 ### 2. Model cast inference
 
@@ -106,6 +108,7 @@ When you specify the underlying model (via attribute or `@mixin` docblock), the 
 | `boolean`, `bool` | `boolean` |
 | `date`, `datetime` | `string` |
 | `timestamp` | `number` |
+| `created_at`, `updated_at` (no cast needed) | `string` |
 | `array`, `collection` | `unknown[] \| Record<string, unknown>` |
 | `object` | `Record<string, unknown>` |
 | `encrypted:array`, etc. | the type of the decrypted value |

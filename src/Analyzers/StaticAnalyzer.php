@@ -3,6 +3,7 @@
 namespace ResourceTs\Analyzers;
 
 use Illuminate\Http\Resources\Json\JsonResource;
+use Illuminate\Http\Resources\Json\ResourceCollection;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Scalar;
@@ -38,6 +39,14 @@ class StaticAnalyzer implements TypeInferrer
      */
     public function analyze(string $resourceClass): array
     {
+        return $this->analyzeShape($resourceClass)->toFields();
+    }
+
+    /**
+     * Infer the fields of a resource, and whether that covers all of them.
+     */
+    public function analyzeShape(string $resourceClass): ArrayShape
+    {
         $model = $this->modelResolver->resolve($resourceClass);
 
         $context = new AnalysisContext(
@@ -47,7 +56,7 @@ class StaticAnalyzer implements TypeInferrer
             nullableColumns: $this->modelResolver->nullableColumns($model),
         );
 
-        return $this->inferToArrayShape($resourceClass, $context)->toFields();
+        return $this->inferToArrayShape($resourceClass, $context);
     }
 
     /**
@@ -527,9 +536,30 @@ class StaticAnalyzer implements TypeInferrer
 
         $argument = $this->argument($call, 0, 'resource');
         $wrapped = $argument === null ? InferredType::unknown() : $this->inferType($argument, $context);
-        $type = new InferredType(TypeName::for($class), $wrapped->optional, $wrapped->nullable);
+
+        // Laravel serializes a resource that wraps null as null, but a relation to many is never null
+        $nullable = $wrapped->nullable
+            || (! $isList && ! is_subclass_of($class, ResourceCollection::class) && $this->mayBeEmptyRelation($argument));
+
+        $type = new InferredType(TypeName::for($class), $wrapped->optional, $nullable);
 
         return $isList ? new InferredType($type->withoutNull()->toListType(), $type->optional, $type->nullable) : $type;
+    }
+
+    /**
+     * Check for $this->relation or $this->whenLoaded('relation'), which are null when nothing is related.
+     */
+    protected function mayBeEmptyRelation(?Expr $expr): bool
+    {
+        if ($expr instanceof Expr\PropertyFetch && $this->isThisExpr($expr->var)) {
+            // $this->resource is the wrapped model itself
+            return ! $expr->name instanceof Node\Identifier || $expr->name->toString() !== 'resource';
+        }
+
+        return $expr instanceof Expr\MethodCall
+            && $this->isThisExpr($expr->var)
+            && $expr->name instanceof Node\Identifier
+            && $expr->name->toString() === 'whenLoaded';
     }
 
     /**
@@ -575,6 +605,11 @@ class StaticAnalyzer implements TypeInferrer
             $type = $type->withoutNull();
         } elseif ($method === 'whenNull') {
             $type = new InferredType('null', nullable: true);
+        }
+
+        // Laravel returns null for a loaded relation that is empty, without calling the callback
+        if ($method === 'whenLoaded' && $type->type !== 'unknown' && ! str_ends_with($type->type, '[]')) {
+            $type = new InferredType($type->type, $type->optional, nullable: true);
         }
 
         $default = $this->argument($call, $position + 1, 'default');

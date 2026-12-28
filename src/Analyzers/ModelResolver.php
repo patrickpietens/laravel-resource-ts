@@ -44,7 +44,20 @@ class ModelResolver
      */
     public function casts(?object $model): array
     {
-        return $model !== null && method_exists($model, 'getCasts') ? $model->getCasts() : [];
+        if ($model === null || ! method_exists($model, 'getCasts')) {
+            return [];
+        }
+
+        $casts = $model->getCasts();
+
+        // Eloquent handles its timestamps as dates without listing them as casts
+        if ($model instanceof Model && $model->usesTimestamps()) {
+            foreach (array_filter([$model->getCreatedAtColumn(), $model->getUpdatedAtColumn()]) as $column) {
+                $casts[$column] ??= 'datetime';
+            }
+        }
+
+        return $casts;
     }
 
     /**

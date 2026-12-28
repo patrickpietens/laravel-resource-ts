@@ -104,7 +104,35 @@ class GenerateTypescriptCommand extends Command
             ])->toArray(),
         );
 
+        $this->reportGaps($definitions);
+
         return self::SUCCESS;
+    }
+
+    /**
+     * Warn about the fields that could not be determined or typed.
+     *
+     * @param  ResourceDefinition[]  $definitions
+     */
+    protected function reportGaps(array $definitions): void
+    {
+        $hasGaps = false;
+
+        foreach ($definitions as $definition) {
+            if (! $definition->complete) {
+                $hasGaps = true;
+                $this->components->warn("{$definition->typeName}: some fields could not be determined and may be missing.");
+            }
+
+            if ($definition->unknownFields !== []) {
+                $hasGaps = true;
+                $this->components->warn("{$definition->typeName}: no type found for ".implode(', ', $definition->unknownFields).'.');
+            }
+        }
+
+        if ($hasGaps) {
+            $this->line('  Add a cast to the model, or set the types with #[Typescript(overrides: [...])].');
+        }
     }
 
     /**
